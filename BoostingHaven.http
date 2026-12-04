@@ -1,0 +1,6 @@
+@BoostingHaven_HostAddress = http://localhost:5114
+
+GET {{BoostingHaven_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###
