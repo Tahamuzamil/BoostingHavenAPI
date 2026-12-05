@@ -1,25 +1,38 @@
 using BoostingHaven.Data;
+using BoostingHaven.DTOs;
 using BoostingHaven.Models;
+using BoostingHaven.Services;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authentication.Google;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using System.Security.Claims;
+using static BoostingHaven.DTOs.AuthDTO;
 
 namespace BoostingHaven.Controllers
 {
     [ApiController]
     [Route("api/[controller]")]
-    public class AuthController : Controller
+    public class AuthController : ControllerBase
     {
         private readonly BoostingHavenDbContext _db;
         private readonly ILogger<AuthController> _logger;
+        private readonly IPasswordHasher<User> _hasher;
+        private readonly IJwtTokenService _jwt;
 
-        public AuthController(BoostingHavenDbContext db, ILogger<AuthController> logger)
+        public AuthController(
+            BoostingHavenDbContext db,
+            ILogger<AuthController> logger,
+            IPasswordHasher<User> hasher,
+            IJwtTokenService jwt)
         {
             _db = db;
             _logger = logger;
+            _hasher = hasher;
+            _jwt = jwt;
         }
 
         [HttpGet("google-login")]
@@ -51,7 +64,6 @@ namespace BoostingHaven.Controllers
                 return BadRequest("Required claims not provided by Google.");
             }
 
-            // Link or create user in SQL Server
             var user = await _db.Users
                 .Include(u => u.ExternalAccounts)
                 .FirstOrDefaultAsync(u => u.GoogleSubjectId == googleId || u.Email == email);
@@ -125,7 +137,6 @@ namespace BoostingHaven.Controllers
                 return BadRequest("Required Discord User ID claim was not returned.");
             }
 
-            // Find existing by Discord ID, then by email
             var user = await _db.Users
                 .Include(u => u.ExternalAccounts)
                 .FirstOrDefaultAsync(u => u.DiscordUserId == discordId || (email != null && u.Email == email));
@@ -172,20 +183,20 @@ namespace BoostingHaven.Controllers
             return Redirect(returnUrl);
         }
 
+        [Authorize]
         [HttpGet("me")]
         public async Task<IActionResult> GetCurrentUser()
         {
-            if (User.Identity?.IsAuthenticated != true)
+            // JWT me "sub" claim = UserId (MapInboundClaims = false hai)
+            var userId = User.FindFirstValue("sub");
+            if (string.IsNullOrEmpty(userId))
             {
                 return Ok(new { isAuthenticated = false });
             }
 
-            var email = User.FindFirstValue(ClaimTypes.Email);
-            var subId = User.FindFirstValue(ClaimTypes.NameIdentifier);
-
             var dbUser = await _db.Users
                 .Include(u => u.ExternalAccounts)
-                .FirstOrDefaultAsync(u => u.Email == email || u.GoogleSubjectId == subId || u.DiscordUserId == subId);
+                .FirstOrDefaultAsync(u => u.UserId == userId);
 
             if (dbUser == null)
             {
@@ -207,51 +218,43 @@ namespace BoostingHaven.Controllers
             });
         }
 
-        public record LoginDto(string Email, string? Password);
-
         [HttpPost("login")]
         public async Task<IActionResult> Login([FromBody] LoginDto dto)
         {
-            if (string.IsNullOrWhiteSpace(dto.Email))
+            if (string.IsNullOrWhiteSpace(dto.Email) || string.IsNullOrWhiteSpace(dto.Password))
             {
-                return BadRequest(new { message = "Email is required." });
+                return BadRequest(new { message = "Email and password are required." });
             }
 
             var cleanEmail = dto.Email.Trim().ToLower();
 
-            // Find user by email or display name
-            var user = await _db.Users
-                .FirstOrDefaultAsync(u => u.Email.ToLower() == cleanEmail
-                                       || u.DisplayName.ToLower() == cleanEmail);
+            var user = await _db.Users.FirstOrDefaultAsync(u => u.Email.ToLower() == cleanEmail);
 
-            if (user == null)
+            // Same message dono cases me, taake attacker ko pata na chale email exist karti hai ya nahi
+            if (user == null || string.IsNullOrEmpty(user.PasswordHash))
             {
-                // Auto-assign category for convenience if new user
-                string cat = "Customer";
-                if (cleanEmail.Contains("admin") || cleanEmail == "a") cat = "Admin";
-                else if (cleanEmail.Contains("player") || cleanEmail.Contains("booster") || cleanEmail == "p") cat = "Player";
+                return Unauthorized(new { message = "Invalid email or password." });
+            }
 
-                user = new User
-                {
-                    UserId = Guid.NewGuid().ToString(),
-                    DisplayName = dto.Email.Split('@')[0],
-                    Email = dto.Email.Trim(),
-                    Role = cat,
-                    Category = cat,
-                    Status = "Active",
-                    CreatedAt = DateTime.UtcNow,
-                    UpdatedAt = DateTime.UtcNow
-                };
+            var result = _hasher.VerifyHashedPassword(user, user.PasswordHash, dto.Password);
+            if (result == PasswordVerificationResult.Failed)
+            {
+                return Unauthorized(new { message = "Invalid email or password." });
+            }
 
-                await _db.Users.AddAsync(user);
+            if (result == PasswordVerificationResult.SuccessRehashNeeded)
+            {
+                user.PasswordHash = _hasher.HashPassword(user, dto.Password);
                 await _db.SaveChangesAsync();
             }
 
             string userCat = user.Category ?? user.Role ?? "Customer";
+            var token = _jwt.CreateToken(user.UserId, user.Email, user.Role ?? userCat);
 
             return Ok(new
             {
                 success = true,
+                token,
                 user = new
                 {
                     id = user.UserId,
@@ -265,16 +268,6 @@ namespace BoostingHaven.Controllers
             });
         }
 
-        public record RegisterDto(
-            string Name,
-            string Email,
-            string? Password,
-            string? Category,
-            string? AvatarUrl,
-            string? RankProofPictureUrl,
-            string? PlatformSpecialty,
-            string? CompetitiveRankTier);
-
         [HttpPost("register")]
         public async Task<IActionResult> Register([FromBody] RegisterDto dto)
         {
@@ -283,35 +276,26 @@ namespace BoostingHaven.Controllers
                 return BadRequest(new { message = "Email is required." });
             }
 
-            var cleanEmail = dto.Email.Trim().ToLower();
-            var existing = await _db.Users.FirstOrDefaultAsync(u => u.Email.ToLower() == cleanEmail);
-            if (existing != null)
+            if (string.IsNullOrWhiteSpace(dto.Password) || dto.Password.Length < 6)
             {
-                if (!string.IsNullOrWhiteSpace(dto.AvatarUrl))
-                {
-                    existing.AvatarUrl = dto.AvatarUrl;
-                    await _db.SaveChangesAsync();
-                }
-
-                return Ok(new
-                {
-                    success = true,
-                    user = new
-                    {
-                        id = existing.UserId,
-                        name = existing.DisplayName,
-                        email = existing.Email,
-                        category = existing.Category ?? existing.Role ?? "Customer",
-                        role = existing.Role ?? "Customer",
-                        avatarUrl = existing.AvatarUrl,
-                        discordTag = existing.DiscordTag ?? $"{existing.DisplayName}#BH"
-                    }
-                });
+                return BadRequest(new { message = "Password must be at least 6 characters." });
             }
 
-            string cat = string.IsNullOrWhiteSpace(dto.Category) ? "Customer" : dto.Category;
-            if (cat.Equals("A", StringComparison.OrdinalIgnoreCase)) cat = "Admin";
-            if (cat.Equals("P", StringComparison.OrdinalIgnoreCase)) cat = "Player";
+            var cleanEmail = dto.Email.Trim().ToLower();
+            var exists = await _db.Users.AnyAsync(u => u.Email.ToLower() == cleanEmail);
+            if (exists)
+            {
+                return Conflict(new { message = "An account with this email already exists." });
+            }
+
+            // Public register se sirf Customer ya Player ban sakta hai, Admin kabhi nahi
+            string cat = "Customer";
+            if (!string.IsNullOrWhiteSpace(dto.Category) &&
+                (dto.Category.Equals("Player", StringComparison.OrdinalIgnoreCase) ||
+                 dto.Category.Equals("P", StringComparison.OrdinalIgnoreCase)))
+            {
+                cat = "Player";
+            }
 
             var newUser = new User
             {
@@ -326,9 +310,11 @@ namespace BoostingHaven.Controllers
                 UpdatedAt = DateTime.UtcNow
             };
 
+            newUser.PasswordHash = _hasher.HashPassword(newUser, dto.Password);
+
             await _db.Users.AddAsync(newUser);
 
-            if (cat.Equals("Player", StringComparison.OrdinalIgnoreCase))
+            if (cat == "Player")
             {
                 var proProfile = new PlayerProfile
                 {
@@ -351,9 +337,12 @@ namespace BoostingHaven.Controllers
 
             await _db.SaveChangesAsync();
 
+            var token = _jwt.CreateToken(newUser.UserId, newUser.Email, newUser.Role!);
+
             return Ok(new
             {
                 success = true,
+                token,
                 user = new
                 {
                     id = newUser.UserId,
@@ -371,6 +360,7 @@ namespace BoostingHaven.Controllers
         [HttpPost("logout")]
         public async Task<IActionResult> Logout()
         {
+            // JWT stateless hota hai, asli logout frontend me token delete karne se hota hai
             await HttpContext.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
             return Ok(new { message = "Logged out successfully" });
         }

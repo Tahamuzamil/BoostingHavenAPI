@@ -1,8 +1,12 @@
 ﻿using BoostingHaven.Data;
+using BoostingHaven.DTOs;
 using BoostingHaven.Models;
 using BoostingHaven.Repositories.Interface;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using System.Security.Claims;
+using static BoostingHaven.DTOs.OrderDTOs;
 
 namespace BoostingHaven.Controllers
 {
@@ -24,12 +28,17 @@ namespace BoostingHaven.Controllers
             _logger = logger;
         }
 
-        public record CreateSessionRequest(
-            string ServiceId,
-            string ServiceName,
-            decimal Price,
-            string Platform,
-            string TargetChannel);
+        // Token se current user ka ID aur role (MapInboundClaims = false hai)
+        private string? CurrentUserId => User.FindFirstValue("sub");
+        private bool IsAdmin => User.IsInRole("Admin");
+
+        // Admin sab orders dekh sakta hai, customer apna, player jis order pe assigned ho
+        private bool CanAccessOrder(Order order)
+        {
+            if (IsAdmin) return true;
+            var uid = CurrentUserId;
+            return uid != null && (order.UserId == uid || order.AssignedPlayerId == uid);
+        }
 
         [HttpPost("session")]
         public async Task<IActionResult> CreateOrderSession([FromBody] CreateSessionRequest request)
@@ -66,23 +75,6 @@ namespace BoostingHaven.Controllers
             });
         }
 
-        public record CreateFullOrderDto(
-            string? OrderNumber,
-            string? UserId,
-            string ServiceId,
-            string ServiceName,
-            decimal Price,
-            string? Platform,
-            string? ContactMethod,
-            string? PaymentMethod,
-            string? CustomerName,
-            string? CustomerEmail,
-            string? GamerTag,
-            string? Credentials,
-            string? DiscordUserId,
-            string? WhatsAppReference,
-            Dictionary<string, string>? Requirements);
-
         // Primary endpoint for creating orders from frontend cart/checkout
         [HttpPost]
         public async Task<IActionResult> CreateOrder([FromBody] CreateFullOrderDto dto)
@@ -110,9 +102,17 @@ namespace BoostingHaven.Controllers
                 });
             }
 
-            // Ensure user exists or create customer record
-            string? customerUserId = dto.UserId;
-            if (string.IsNullOrWhiteSpace(customerUserId))
+            // Logged-in user: ID token se. dto.UserId ko trust nahi karte.
+            string? customerUserId = null;
+            var tokenUserId = CurrentUserId;
+            if (!string.IsNullOrEmpty(tokenUserId) &&
+                await _db.Users.AnyAsync(u => u.UserId == tokenUserId))
+            {
+                customerUserId = tokenUserId;
+            }
+
+            // Guest checkout: email se customer dhoondo ya naya banao
+            if (string.IsNullOrEmpty(customerUserId))
             {
                 var email = dto.CustomerEmail ?? $"{orderNumber.ToLower()}@customer.boostinghaven.com";
                 var existingUser = await _db.Users.FirstOrDefaultAsync(u => u.Email == email);
@@ -128,6 +128,7 @@ namespace BoostingHaven.Controllers
                         DisplayName = dto.CustomerName ?? "Customer",
                         Email = email,
                         Role = "Customer",
+                        Category = "Customer",
                         Status = "Active",
                         CreatedAt = DateTime.UtcNow,
                         UpdatedAt = DateTime.UtcNow
@@ -212,15 +213,6 @@ namespace BoostingHaven.Controllers
             });
         }
 
-        public record CreateWhatsAppOrderDto(
-            string OrderReference,
-            string ServiceId,
-            string ServiceName,
-            decimal Price,
-            string Platform,
-            string? CustomerName,
-            string? CustomerEmail);
-
         [HttpPost("whatsapp")]
         public async Task<IActionResult> CreateWhatsAppOrder([FromBody] CreateWhatsAppOrderDto dto)
         {
@@ -248,15 +240,6 @@ namespace BoostingHaven.Controllers
                 createdAt = order.CreatedAt
             });
         }
-
-        public record CreateDiscordOrderDto(
-            string OrderReference,
-            string ServiceId,
-            string ServiceName,
-            decimal Price,
-            string Platform,
-            string? GamerTag,
-            string? DiscordUserId);
 
         [HttpPost("discord")]
         public async Task<IActionResult> CreateDiscordOrder([FromBody] CreateDiscordOrderDto dto)
@@ -291,32 +274,14 @@ namespace BoostingHaven.Controllers
             });
         }
 
+        // Sirf Admin track kar sakta hai. Role ab token se check hota hai, URL se nahi.
+        [Authorize(Roles = "Admin")]
         [HttpGet("track/{reference}")]
-        public async Task<IActionResult> TrackOrder(string reference, [FromQuery] string? role = null)
+        public async Task<IActionResult> TrackOrder(string reference)
         {
             if (string.IsNullOrWhiteSpace(reference))
             {
                 return BadRequest("Reference is required.");
-            }
-
-            // Scenario Enforcement: Only Admin can track orders; customers cannot track orders.
-            bool isAdmin = false;
-            if (!string.IsNullOrWhiteSpace(role) && (role.Equals("Admin", StringComparison.OrdinalIgnoreCase) || role.Equals("A", StringComparison.OrdinalIgnoreCase)))
-            {
-                isAdmin = true;
-            }
-            else if (User.Identity?.IsAuthenticated == true && (User.IsInRole("Admin") || User.Claims.Any(c => c.Value.Equals("Admin", StringComparison.OrdinalIgnoreCase))))
-            {
-                isAdmin = true;
-            }
-
-            if (!isAdmin)
-            {
-                return StatusCode(403, new
-                {
-                    restricted = true,
-                    message = "Access Denied: Only Admin operators can track orders. Customers cannot track orders directly."
-                });
             }
 
             var refClean = reference.Trim();
@@ -325,6 +290,8 @@ namespace BoostingHaven.Controllers
                 .Include(o => o.MatchLogs)
                 .Include(o => o.Proofs)
                 .Include(o => o.AssignedPlayer)
+                .AsSplitQuery()
+                .AsNoTracking()
                 .FirstOrDefaultAsync(o =>
                     o.OrderNumber == refClean ||
                     o.OrderId == refClean ||
@@ -339,11 +306,13 @@ namespace BoostingHaven.Controllers
             string? boosterNickname = null;
             if (!string.IsNullOrEmpty(order.AssignedPlayerId))
             {
-                var profile = await _db.PlayerProfiles.FirstOrDefaultAsync(p => p.UserId == order.AssignedPlayerId);
+                var profile = await _db.PlayerProfiles
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(p => p.UserId == order.AssignedPlayerId);
                 boosterNickname = profile?.ProNickname ?? order.AssignedPlayer?.DisplayName ?? "Assigned Verified Pro";
             }
 
-            // Return sanitized public tracking info (zero passwords or credentials exposed)
+            // Sanitized tracking info (passwords/credentials expose nahi hote)
             return Ok(new
             {
                 orderNumber = order.OrderNumber,
@@ -385,13 +354,24 @@ namespace BoostingHaven.Controllers
             });
         }
 
+        // Customer sirf apne orders dekh sakta hai, Admin kisi ke bhi
+        [Authorize]
         [HttpGet("user/{userId}")]
         public async Task<IActionResult> GetUserOrders(string userId)
         {
+            if (!IsAdmin)
+            {
+                var myId = CurrentUserId;
+                var myEmail = User.FindFirstValue("email");
+                var isMine = userId == myId ||
+                             (!string.IsNullOrEmpty(myEmail) &&
+                              userId.Equals(myEmail, StringComparison.OrdinalIgnoreCase));
+                if (!isMine) return Forbid();
+            }
+
             var orders = await _db.Orders
+                .AsNoTracking()
                 .Where(o => o.UserId == userId || o.CustomerEmail == userId)
-                .Include(o => o.MatchLogs)
-                .Include(o => o.Proofs)
                 .OrderByDescending(o => o.CreatedAt)
                 .Select(o => new
                 {
@@ -411,46 +391,31 @@ namespace BoostingHaven.Controllers
             return Ok(orders);
         }
 
-        public record SendMessageDto(string SenderUserId, string SenderRole, string MessageText, bool IsAdminOnly = false);
-
+        // Sender ID aur role token se aate hain, body se nahi
+        [Authorize]
         [HttpPost("{orderId}/messages")]
         public async Task<IActionResult> SendMessage(string orderId, [FromBody] SendMessageDto dto)
         {
+            if (string.IsNullOrWhiteSpace(dto.MessageText))
+            {
+                return BadRequest("Message text is required.");
+            }
+
             var order = await _db.Orders.FirstOrDefaultAsync(o => o.OrderId == orderId || o.OrderNumber == orderId);
             if (order == null) return NotFound("Order not found.");
 
-            string senderId = dto.SenderUserId;
-            var existingUser = await _db.Users.FirstOrDefaultAsync(u => u.UserId == senderId);
-            if (existingUser == null)
-            {
-                if (dto.SenderRole == "Customer" && !string.IsNullOrEmpty(order.UserId))
-                {
-                    senderId = order.UserId;
-                }
-                else
-                {
-                    var autoUser = new User
-                    {
-                        UserId = senderId,
-                        DisplayName = dto.SenderRole == "Admin" ? "Admin Operator" : "Customer",
-                        Email = $"{senderId.ToLower().Replace(" ", "_")}@boostinghaven.com",
-                        Role = dto.SenderRole,
-                        Status = "Active",
-                        CreatedAt = DateTime.UtcNow,
-                        UpdatedAt = DateTime.UtcNow
-                    };
-                    await _db.Users.AddAsync(autoUser);
-                    await _db.SaveChangesAsync();
-                }
-            }
+            if (!CanAccessOrder(order)) return Forbid();
+
+            var senderId = CurrentUserId!;
+            var senderRole = User.FindFirstValue("role") ?? "Customer";
 
             var message = new OrderMessage
             {
                 OrderId = order.OrderId,
                 SenderUserId = senderId,
-                SenderRole = dto.SenderRole,
-                MessageText = dto.MessageText,
-                IsAdminOnlyNote = dto.IsAdminOnly,
+                SenderRole = senderRole,
+                MessageText = dto.MessageText.Trim(),
+                IsAdminOnlyNote = IsAdmin && dto.IsAdminOnly, // admin-only note sirf admin bana sakta hai
                 CreatedAt = DateTime.UtcNow
             };
 
@@ -468,14 +433,23 @@ namespace BoostingHaven.Controllers
             });
         }
 
+        [Authorize]
         [HttpGet("{orderId}/messages")]
-        public async Task<IActionResult> GetMessages(string orderId, [FromQuery] bool isAdmin = false)
+        public async Task<IActionResult> GetMessages(string orderId)
         {
-            var order = await _db.Orders.FirstOrDefaultAsync(o => o.OrderId == orderId || o.OrderNumber == orderId);
+            var order = await _db.Orders
+                .AsNoTracking()
+                .FirstOrDefaultAsync(o => o.OrderId == orderId || o.OrderNumber == orderId);
             if (order == null) return NotFound("Order not found.");
 
-            var query = _db.OrderMessages.Where(m => m.OrderId == order.OrderId);
-            if (!isAdmin)
+            if (!CanAccessOrder(order)) return Forbid();
+
+            var query = _db.OrderMessages
+                .AsNoTracking()
+                .Where(m => m.OrderId == order.OrderId);
+
+            // Admin-only notes sirf admin ko dikhte hain (token se check)
+            if (!IsAdmin)
             {
                 query = query.Where(m => !m.IsAdminOnlyNote);
             }

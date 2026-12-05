@@ -1,24 +1,30 @@
 ﻿using BoostingHaven.Data;
-using BoostingHaven.Filters;
+using BoostingHaven.DTOs;
 using BoostingHaven.Models;
 using BoostingHaven.Repositories.Interface;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using System.Security.Claims;
+using static BoostingHaven.DTOs.AdminDTOs;
 
 namespace BoostingHaven.Controllers
 {
-    [JwtAuthorize]
-
     [ApiController]
+    [Authorize(Roles = "Admin")]
     [Route("api/[controller]")]
-    public class AdminController : Controller
+    public class AdminController : ControllerBase
     {
         private readonly BoostingHavenDbContext _db;
         private readonly IOrderLifecycleService _lifecycle;
         private readonly IStorageService _storage;
         private readonly IDiscordBotService _discordBot;
         private readonly ILogger<AdminController> _logger;
+
+        private static readonly HashSet<string> AllowedStatuses = new()
+        {
+            "Pending", "Open", "Accepted", "InProgress", "UnderReview", "Completed", "Cancelled"
+        };
 
         public AdminController(
             BoostingHavenDbContext db,
@@ -34,7 +40,9 @@ namespace BoostingHaven.Controllers
             _logger = logger;
         }
 
-        [Authorize]
+        // JWT ke "sub" claim se current admin ka UserId
+        private string AdminId => User.FindFirstValue("sub") ?? "UnknownAdmin";
+
         [HttpGet("orders")]
         public async Task<IActionResult> GetOrders(
             [FromQuery] string? status = null,
@@ -48,6 +56,7 @@ namespace BoostingHaven.Controllers
                 .Include(o => o.MatchLogs)
                 .Include(o => o.Proofs)
                 .Include(o => o.AssignedPlayer)
+                .AsSplitQuery()
                 .AsNoTracking()
                 .AsQueryable();
 
@@ -151,7 +160,9 @@ namespace BoostingHaven.Controllers
 
             var totalRevenue = orders.Where(o => o.Status != "Cancelled").Sum(o => o.PriceSnapshot);
             var completedRevenue = orders.Where(o => o.Status == "Completed").Sum(o => o.PriceSnapshot);
-            var totalBoosterPayouts = earnings.Where(e => e.PayoutStatus == "Paid" || e.PayoutStatus == "Approved").Sum(e => e.PlayerPayoutAmount);
+            var totalBoosterPayouts = earnings
+                .Where(e => e.PayoutStatus == "Paid" || e.PayoutStatus == "Approved")
+                .Sum(e => e.PlayerPayoutAmount);
 
             // Platform breakdown
             var byPlatform = orders.GroupBy(o => o.Platform ?? "Unknown")
@@ -207,8 +218,6 @@ namespace BoostingHaven.Controllers
             });
         }
 
-        public record AssignBoosterRequest(string PlayerId, string? Notes);
-
         [HttpPost("orders/{orderId}/assign")]
         public async Task<IActionResult> AssignBooster(string orderId, [FromBody] AssignBoosterRequest req)
         {
@@ -218,7 +227,11 @@ namespace BoostingHaven.Controllers
             var player = await _db.Users.FirstOrDefaultAsync(u => u.UserId == req.PlayerId);
             var profile = await _db.PlayerProfiles.FirstOrDefaultAsync(p => p.UserId == req.PlayerId);
 
+            if (player == null) return NotFound("Player not found.");
+
+            var oldStatus = order.Status;
             var prevPlayer = order.AssignedPlayerId;
+
             order.AssignedPlayerId = req.PlayerId;
             order.AssignedAt = DateTime.UtcNow;
             if (order.Status == "Pending" || order.Status == "Open")
@@ -227,29 +240,29 @@ namespace BoostingHaven.Controllers
                 order.StartedAt = DateTime.UtcNow;
             }
             order.BoosterVpnLocation = profile?.VpnResidentialCountry ?? "United Kingdom (Residential)";
-            order.CurrentScore = $"Booster {profile?.ProNickname ?? player?.DisplayName ?? "Assigned"} Connected & Preparing Match.";
+            order.CurrentScore = $"Booster {profile?.ProNickname ?? player.DisplayName ?? "Assigned"} Connected & Preparing Match.";
             order.UpdatedAt = DateTime.UtcNow;
 
             _db.OrderAuditLogs.Add(new OrderAuditLog
             {
                 OrderId = order.OrderId,
-                ActorUserId = "Admin",
+                ActorUserId = AdminId,
                 ActorRole = "Admin",
                 ActionType = "Assigned",
                 OldStatus = prevPlayer == null ? "Unassigned" : $"Reassigned from {prevPlayer}",
                 NewStatus = order.Status,
-                Description = $"Admin assigned order #{order.OrderNumber} to pro player {profile?.ProNickname ?? player?.DisplayName}. {req.Notes}",
+                Description = $"Admin assigned order #{order.OrderNumber} to pro player {profile?.ProNickname ?? player.DisplayName}. {req.Notes}",
                 Timestamp = DateTime.UtcNow
             });
 
             _db.OrderStatusHistory.Add(new OrderStatusHistory
             {
                 OrderId = order.OrderId,
-                PreviousStatus = "Pending",
+                PreviousStatus = oldStatus,
                 NewStatus = order.Status,
-                ChangedByUserId = "Admin",
+                ChangedByUserId = AdminId,
                 ChangedAt = DateTime.UtcNow,
-                Notes = $"Booster {profile?.ProNickname ?? player?.DisplayName} assigned by Admin."
+                Notes = $"Booster {profile?.ProNickname ?? player.DisplayName} assigned by Admin."
             });
 
             await _db.SaveChangesAsync();
@@ -263,13 +276,14 @@ namespace BoostingHaven.Controllers
             });
         }
 
-        public record UpdateStatusRequest(string NewStatus, string? Notes);
-
         [HttpPost("orders/{orderId}/status")]
         public async Task<IActionResult> UpdateOrderStatus(string orderId, [FromBody] UpdateStatusRequest request)
         {
             var order = await _db.Orders.FirstOrDefaultAsync(o => o.OrderId == orderId || o.OrderNumber == orderId);
             if (order == null) return NotFound("Order not found.");
+
+            if (!AllowedStatuses.Contains(request.NewStatus))
+                return BadRequest($"Invalid status. Allowed: {string.Join(", ", AllowedStatuses)}");
 
             var oldStatus = order.Status;
             order.Status = request.NewStatus;
@@ -285,7 +299,7 @@ namespace BoostingHaven.Controllers
                 OrderId = order.OrderId,
                 PreviousStatus = oldStatus,
                 NewStatus = request.NewStatus,
-                ChangedByUserId = "Admin",
+                ChangedByUserId = AdminId,
                 ChangedAt = DateTime.UtcNow,
                 Notes = request.Notes ?? $"Status updated by Admin to {request.NewStatus}."
             });
@@ -293,7 +307,7 @@ namespace BoostingHaven.Controllers
             _db.OrderAuditLogs.Add(new OrderAuditLog
             {
                 OrderId = order.OrderId,
-                ActorUserId = "Admin",
+                ActorUserId = AdminId,
                 ActorRole = "Admin",
                 ActionType = "StatusChanged",
                 OldStatus = oldStatus,
@@ -319,10 +333,8 @@ namespace BoostingHaven.Controllers
             });
         }
 
-        public record ApproveOrderRequest(string? Remarks);
-
         [HttpPost("orders/{orderId}/approve")]
-        public async Task<IActionResult> ApproveAndFinalizeOrder(string orderId, [FromBody] ApproveOrderRequest req)
+        public async Task<IActionResult> ApproveAndFinalizeOrder(string orderId, [FromBody] ApproveOrderRequest? req)
         {
             var order = await _db.Orders
                 .Include(o => o.Proofs)
@@ -330,11 +342,16 @@ namespace BoostingHaven.Controllers
 
             if (order == null) return NotFound("Order not found.");
 
+            if (order.Status == "Completed") return BadRequest("Order is already completed.");
+            if (order.Status == "Cancelled") return BadRequest("Cancelled order cannot be approved.");
+
+            var oldStatus = order.Status;
+
             order.Status = "Completed";
             order.CompletedAt = DateTime.UtcNow;
             order.ProgressPercentage = 100;
             order.CurrentScore = "Verified 100% Completed by Admin • Proof Approved";
-            order.AdminRemarks = req.Remarks ?? "Approved by Admin. All targets met ban-free.";
+            order.AdminRemarks = req?.Remarks ?? "Approved by Admin. All targets met ban-free.";
             order.UpdatedAt = DateTime.UtcNow;
 
             // Approve all attached proofs
@@ -365,10 +382,10 @@ namespace BoostingHaven.Controllers
             _db.OrderAuditLogs.Add(new OrderAuditLog
             {
                 OrderId = order.OrderId,
-                ActorUserId = "Admin",
+                ActorUserId = AdminId,
                 ActorRole = "Admin",
                 ActionType = "Approved",
-                OldStatus = "UnderReview",
+                OldStatus = oldStatus,
                 NewStatus = "Completed",
                 Description = $"Order #{order.OrderNumber} approved and finalized by admin. Payout queued.",
                 Timestamp = DateTime.UtcNow
@@ -377,9 +394,9 @@ namespace BoostingHaven.Controllers
             _db.OrderStatusHistory.Add(new OrderStatusHistory
             {
                 OrderId = order.OrderId,
-                PreviousStatus = "UnderReview",
+                PreviousStatus = oldStatus,
                 NewStatus = "Completed",
-                ChangedByUserId = "Admin",
+                ChangedByUserId = AdminId,
                 ChangedAt = DateTime.UtcNow,
                 Notes = "Admin verified match proofs and finalized order."
             });
@@ -395,8 +412,6 @@ namespace BoostingHaven.Controllers
             });
         }
 
-        public record AdminRemarkRequest(string Remark);
-
         [HttpPost("orders/{orderId}/remark")]
         public async Task<IActionResult> AddRemark(string orderId, [FromBody] AdminRemarkRequest req)
         {
@@ -409,7 +424,7 @@ namespace BoostingHaven.Controllers
             _db.OrderAuditLogs.Add(new OrderAuditLog
             {
                 OrderId = order.OrderId,
-                ActorUserId = "Admin",
+                ActorUserId = AdminId,
                 ActorRole = "Admin",
                 ActionType = "RemarkAdded",
                 OldStatus = order.Status,
@@ -474,8 +489,6 @@ namespace BoostingHaven.Controllers
             }));
         }
 
-        public record UpdateBoosterStatusRequest(string Status, decimal? CommissionRate, bool? IsAvailable);
-
         [HttpPost("boosters/{userId}/status")]
         public async Task<IActionResult> UpdateBoosterStatus(string userId, [FromBody] UpdateBoosterStatusRequest req)
         {
@@ -508,8 +521,6 @@ namespace BoostingHaven.Controllers
                 return BadRequest("No file uploaded or file is empty.");
             }
 
-            var adminUserId = User.Identity?.Name ?? "AdminOperator";
-
             await using var stream = file.OpenReadStream();
             var (success, message, attachment) = await _storage.SaveProofAttachmentAsync(
                 orderId: orderId,
@@ -517,7 +528,7 @@ namespace BoostingHaven.Controllers
                 contentType: file.ContentType,
                 fileSize: file.Length,
                 fileStream: stream,
-                uploaderUserId: adminUserId);
+                uploaderUserId: AdminId);
 
             if (!success)
             {

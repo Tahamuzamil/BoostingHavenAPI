@@ -43,6 +43,7 @@ namespace BoostingHaven.Models
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
 
         public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+        public string? PasswordHash { get; set; }
 
         // Navigation properties
         public ICollection<Order> Orders { get; set; } = new List<Order>();
